@@ -2,6 +2,7 @@ import { convert, convertFutures } from './utils/binance'
 import {
   krakenOpenOrderFill,
   krakenOpenOrdersRemovalIsFill,
+  isKrakenLiquidationFill,
 } from './utils/krakenOpenOrders'
 import { WebsocketClient } from 'binance'
 import { withLosslessOrderIds } from './binance-custom'
@@ -3356,6 +3357,7 @@ class UserConnector {
                         msg.data,
                         msg.ts,
                         uuid || userId,
+                        msg.arg.instType,
                       )
                 if (convertedMessage) {
                   this.userStreamEvent(id, convertedMessage)
@@ -5051,21 +5053,39 @@ class UserConnector {
                   ? d.accountType === 'SPOT'
                   : d.accountType === 'UNIFIED',
       )
-      .flatMap((d) => d.coin)
-      .map((b) => {
-        const locked = `${
+      .flatMap((d) => d.coin.map((b) => ({ d, b })))
+      .map(({ d, b }) => {
+        const committed =
           parseFloat(b.locked || '0') +
           parseFloat(b.totalOrderIM || '0') +
           parseFloat(b.totalPositionIM || '0')
-        }`
+        const raw =
+          parseFloat(b.free || '0') +
+          parseFloat(b.walletBalance || '0') -
+          committed
+        // Unified accounts: the venue checks a new order against the
+        // account's `totalAvailableBalance` (USD), which nets out open
+        // positions' unrealized loss; `raw` does not. Cap USDT/USDC (never
+        // raise) and let `locked` take the rest, as the REST balance does
+        // (exchange-connector-sh spec 052; spec 024 here).
+        let cap = NaN
+        if (
+          d.accountType === 'UNIFIED' &&
+          (b.coin === 'USDT' || b.coin === 'USDC')
+        ) {
+          const pool = parseFloat(`${d.totalAvailableBalance ?? ''}`)
+          const equity = parseFloat(`${b.equity ?? ''}`)
+          const usd = parseFloat(`${b.usdValue ?? ''}`)
+          const price = equity > 0 && usd > 0 ? usd / equity : 1
+          cap = Number.isFinite(pool) ? Math.max(pool, 0) / price : NaN
+        }
+        const free = Number.isFinite(cap)
+          ? Math.max(Math.min(raw, cap), 0)
+          : raw
         return {
           asset: b.coin,
-          free: `${
-            parseFloat(b.free || '0') +
-            parseFloat(b.walletBalance || '0') -
-            +locked
-          }`,
-          locked,
+          free: `${free}`,
+          locked: `${committed + (raw - free)}`,
         }
       })
     if (!balances.length) {
@@ -5256,9 +5276,21 @@ class UserConnector {
     msg: BitgetFuturesBalance[],
     time: number,
     userId: string,
+    instType?: string,
   ): OutboundAccountPosition | undefined {
     const balances = msg.map((m) => {
-      const available = +m.available
+      // In cross mode the venue accepts a new order only up to
+      // `maxOpenPosAvailable`, which nets the open cross positions'
+      // unrealized loss out; `available` does not. Cap `free` at it (never
+      // raise it) on the linear product types, as the REST balance does
+      // (exchange-connector-sh spec 051); `locked` keeps the partition.
+      const spendable =
+        instType === 'COIN-FUTURES'
+          ? NaN
+          : parseFloat(`${m.maxOpenPosAvailable ?? ''}`)
+      const available = Number.isFinite(spendable)
+        ? Math.max(Math.min(+m.available, spendable), 0)
+        : +m.available
       const margin = +m.equity - +((m as any).unrealizedPL ?? '0') - available
 
       return {
@@ -5519,7 +5551,9 @@ class UserConnector {
           totalQuoteTradeQuantity: `${totals.cost}`,
           totalTradeQuantity: `${krakenQty(totals.qty)}`,
           uniqueMessageId: `kraken${channel}${JSON.stringify(fill)}`,
-          liquidation: false,
+          // A venue liquidation chunk (fill_type), so main-app closes the deal
+          // it ended instead of dropping it as an unknown order.
+          liquidation: isKrakenLiquidationFill(fill),
           ...krakenFillFeeFields(totals),
         })
       }
