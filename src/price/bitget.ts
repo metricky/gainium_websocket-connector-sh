@@ -24,6 +24,7 @@ import {
   splitBitgetCoinmMarkets,
 } from '../utils/bitgetInverse'
 import getAllExchangeInfo from '../utils/exchange'
+import { bitgetLinearInstType } from '../utils/bitgetLinearInstType'
 import CommonConnector from './common'
 import { findSilentClients } from './clientSilence'
 
@@ -68,9 +69,32 @@ type BitgetClient = {
   id: number
 }[]
 
-const maxSubs = 900
+/**
+ * Topics per socket. A chunk goes to a socket only if it fits whole, so this
+ * is a hard cap; the old `subs < 900` test let a socket reach 1000.
+ */
+export const maxSubs = 800
+
+/** The fullest socket that still has room for `n` more topics. */
+export function pickBitgetClient<T extends { subs: number }>(
+  pool: T[],
+  n: number,
+  cap = maxSubs,
+): T | undefined {
+  return pool
+    .filter((c) => c.subs + n <= cap)
+    .sort((a, b) => b.subs - a.subs)[0]
+}
 
 const chunkSize = 200
+
+/**
+ * Topics per USDT/USDC-futures ticker socket. These tickers push several times a
+ * second each. The venue resets a v2 public socket carrying hundreds of them
+ * (close 1006, every ~30 s), and recommends fewer than 50 channels per
+ * connection. Chunks are this size too, so a chunk always fits a fresh socket.
+ */
+export const usdmTickerMaxSubs = 50
 
 /**
  * A socket that delivered no market data this long after it (re)opened, while
@@ -358,7 +382,11 @@ class BitgetConnector extends CommonConnector {
     )
     client.on('update', (msg) => this.bitgetInverseCb(msg))
     client.on('open', this.commonWsOpenCb(ExchangeEnum.bitgetCoinm, type))
-    client.on('exception', this.bitgetRestartCb(ExchangeEnum.bitgetCoinm))
+    client.logLabel = `BITGETCOINM v3 ${type}`
+    client.on(
+      'exception',
+      this.bitgetRestartCb(ExchangeEnum.bitgetCoinm, client),
+    )
     client.on(
       'reconnected',
       this.commonWsReconnectCb(ExchangeEnum.bitgetCoinm, type),
@@ -374,9 +402,7 @@ class BitgetConnector extends CommonConnector {
         topic: 'ticker' as const,
         symbol: bitgetInverseVenueSymbol(symbol),
       }
-      const cl = this.bitgetClientV3CoinmTicker
-        .filter((c) => c.subs < maxSubs)
-        .sort((a, b) => b.subs - a.subs)[0]
+      const cl = pickBitgetClient(this.bitgetClientV3CoinmTicker, 1)
       if (cl) {
         cl.client.subscribe(topic)
         cl.subs += 1
@@ -413,9 +439,7 @@ class BitgetConnector extends CommonConnector {
       symbol: venue,
       interval,
     }
-    const cl = this.bitgetClientV3CoinmCandle
-      .filter((c) => c.subs < maxSubs)
-      .sort((a, b) => b.subs - a.subs)[0]
+    const cl = pickBitgetClient(this.bitgetClientV3CoinmCandle, 1)
     if (cl) {
       cl.client.subscribe(topic)
       cl.subs += 1
@@ -440,7 +464,8 @@ class BitgetConnector extends CommonConnector {
     )
     client.on('update', (msg) => this.bitgetRealityCandleCb(msg))
     client.on('open', this.commonWsOpenCb(ExchangeEnum.bitget, 'candle'))
-    client.on('exception', this.bitgetRestartCb(ExchangeEnum.bitget))
+    client.logLabel = 'BITGET v3 reality candle'
+    client.on('exception', this.bitgetRestartCb(ExchangeEnum.bitget, client))
     client.on(
       'reconnected',
       this.commonWsReconnectCb(ExchangeEnum.bitget, 'candle'),
@@ -470,6 +495,7 @@ class BitgetConnector extends CommonConnector {
       market: 'v5' as const,
     }
     const client = new WSClient(settings, obsoleteWsLoggerOptions)
+    client.logLabel = `${exchange.toUpperCase()} ${type}`
     const activity = { lastData: 0, createdAt: Date.now() }
     this.clientActivity.set(client, activity)
     client.on('update', (msg: any) => {
@@ -482,7 +508,7 @@ class BitgetConnector extends CommonConnector {
     client.on('exception', (data: any) =>
       this.dropRejectedTopic(client, exchange, data),
     )
-    client.on('exception', this.bitgetRestartCb(exchange))
+    client.on('exception', this.bitgetRestartCb(exchange, client))
     client.on('reconnected', this.commonWsReconnectCb(exchange, type))
     return client
   }
@@ -606,7 +632,16 @@ class BitgetConnector extends CommonConnector {
     this.inverseChannels.clear()
   }
 
-  private bitgetRestartCb(e?: ExchangeEnum) {
+  /**
+   * A venue error on a socket. With the socket that raised it, only that
+   * socket is rebuilt: a "Service upgrade in progress" notice is addressed to
+   * one connection, and rebuilding all of them dropped every Bitget stream
+   * for each one. Without one (the init catch path) everything restarts.
+   */
+  private bitgetRestartCb(
+    e?: ExchangeEnum,
+    client?: WSClient | WebsocketClientV3Public,
+  ) {
     return (data?: any) => {
       let skip = false
 
@@ -621,10 +656,60 @@ class BitgetConnector extends CommonConnector {
           }`,
         )
       }
-      if (!skip) {
-        this.stopBitget()
-        this.init()
+      if (skip) {
+        return
       }
+      if (client) {
+        this.restartOneClient(client)
+        return
+      }
+      this.stopBitget()
+      this.init()
+    }
+  }
+
+  /** Rebuild the one socket `client` with its own subscriptions. */
+  private restartOneClient(client: WSClient | WebsocketClientV3Public) {
+    for (const pool of v2Pools) {
+      const entry = this[pool.name].find((c) => c.client === client)
+      if (entry) {
+        this.recreateClient(pool, entry.id)
+        return
+      }
+    }
+    const v3Pools = [
+      {
+        name: 'bitgetClientCandleReality',
+        make: (c: WebsocketClientV3Public) => this.getBitgetRealityClient(c),
+      },
+      {
+        name: 'bitgetClientV3CoinmTicker',
+        make: (c: WebsocketClientV3Public) =>
+          this.getBitgetInverseClient('ticker', c),
+      },
+      {
+        name: 'bitgetClientV3CoinmCandle',
+        make: (c: WebsocketClientV3Public) =>
+          this.getBitgetInverseClient('candle', c),
+      },
+    ] as const
+    for (const pool of v3Pools) {
+      const entry = this[pool.name].find((c) => c.client === client)
+      if (!entry) {
+        continue
+      }
+      const store = entry.client.getWsStore()
+      const topics = store
+        .getKeys()
+        .flatMap((k) => [...store.getTopics(k)].flat())
+      const fresh = pool.make(entry.client)
+      if (topics.length) {
+        fresh.subscribe(topics)
+      }
+      this[pool.name] = this[pool.name].map((c) =>
+        c.id === entry.id ? { client: fresh, subs: c.subs, id: c.id } : c,
+      )
+      return
     }
   }
 
@@ -752,27 +837,23 @@ class BitgetConnector extends CommonConnector {
       }
       i = 0
       let chunks = marketsUsdm.reduce((acc, curr, i) => {
-        const index = Math.floor(i / chunkSize)
+        const index = Math.floor(i / usdmTickerMaxSubs)
         if (!acc[index]) {
           acc[index] = []
         }
         acc[index].push({
-          instType: curr.endsWith('USDC')
-            ? demo
-              ? 'SUSDC-FUTURES'
-              : 'USDC-FUTURES'
-            : demo
-              ? 'SUSDT-FUTURES'
-              : 'USDT-FUTURES',
+          instType: bitgetLinearInstType(curr, demo),
           instId: curr,
           channel: 'ticker',
         })
         return acc
       }, [] as WsTopicSubscribeEventArgsV2[][])
       for (const chunk of chunks) {
-        const cl = this.bitgetClientUsdm
-          .filter((c) => c.subs < maxSubs)
-          .sort((a, b) => b.subs - a.subs)[0]
+        const cl = pickBitgetClient(
+          this.bitgetClientUsdm,
+          chunk.length,
+          usdmTickerMaxSubs,
+        )
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
@@ -826,9 +907,7 @@ class BitgetConnector extends CommonConnector {
         return acc
       }, [] as WsTopicSubscribeEventArgsV2[][])
       for (const chunk of chunks) {
-        const cl = this.bitgetClientCoinm
-          .filter((c) => c.subs < maxSubs)
-          .sort((a, b) => b.subs - a.subs)[0]
+        const cl = pickBitgetClient(this.bitgetClientCoinm, chunk.length)
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
@@ -871,9 +950,7 @@ class BitgetConnector extends CommonConnector {
         return acc
       }, [] as WsTopicSubscribeEventArgsV2[][])
       for (const chunk of chunks) {
-        const cl = this.bitgetClient
-          .filter((c) => c.subs < maxSubs)
-          .sort((a, b) => b.subs - a.subs)[0]
+        const cl = pickBitgetClient(this.bitgetClient, chunk.length)
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
@@ -950,13 +1027,7 @@ class BitgetConnector extends CommonConnector {
       market === 'spot'
         ? 'SPOT'
         : market === 'linear'
-          ? symbol.endsWith('USDC') || symbol.endsWith('PERP')
-            ? demo
-              ? 'SUSDC-FUTURES'
-              : 'USDC-FUTURES'
-            : demo
-              ? 'SUSDT-FUTURES'
-              : 'USDT-FUTURES'
+          ? bitgetLinearInstType(symbol, demo)
           : demo
             ? 'SCOIN-FUTURES'
             : 'COIN-FUTURES'
@@ -1020,9 +1091,7 @@ class BitgetConnector extends CommonConnector {
         this.mainData[ExchangeEnum.bitget] = this.base
       }
       for (const chunk of chunks) {
-        const cl = this.bitgetClientCandle
-          .filter((c) => c.subs < maxSubs)
-          .sort((a, b) => b.subs - a.subs)[0]
+        const cl = pickBitgetClient(this.bitgetClientCandle, chunk.length)
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
@@ -1047,9 +1116,7 @@ class BitgetConnector extends CommonConnector {
         this.mainData[ExchangeEnum.bitgetUsdm] = this.base
       }
       for (const chunk of chunks) {
-        const cl = this.bitgetClientCandleUsdm
-          .filter((c) => c.subs < maxSubs)
-          .sort((a, b) => b.subs - a.subs)[0]
+        const cl = pickBitgetClient(this.bitgetClientCandleUsdm, chunk.length)
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
@@ -1074,9 +1141,7 @@ class BitgetConnector extends CommonConnector {
         this.mainData[ExchangeEnum.bitgetCoinm] = this.base
       }
       for (const chunk of chunks) {
-        const cl = this.bitgetClientCandleCoinm
-          .filter((c) => c.subs < maxSubs)
-          .sort((a, b) => b.subs - a.subs)[0]
+        const cl = pickBitgetClient(this.bitgetClientCandleCoinm, chunk.length)
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
@@ -1120,9 +1185,7 @@ class BitgetConnector extends CommonConnector {
       symbol,
       interval,
     }
-    const cl = this.bitgetClientCandleReality
-      .filter((c) => c.subs < maxSubs)
-      .sort((a, b) => b.subs - a.subs)[0]
+    const cl = pickBitgetClient(this.bitgetClientCandleReality, 1)
     if (cl) {
       cl.client.subscribe(topic)
       cl.subs += 1

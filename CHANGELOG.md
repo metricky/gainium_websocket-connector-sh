@@ -5,6 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.38] - 2026-12-10
+
+### Fixed
+
+- Bitget USDC-margined perpetuals (`…PERP`) are subscribed to the price ticker as USDC futures, so they receive live prices, and their ticker socket is no longer judged silent and rebuilt every few minutes
+
+## [1.16.37] - 2026-12-07
+
+### Security
+
+- Updated the WebSocket library to 8.23 for a published security advisory
+
+## [1.16.36] - 2026-12-07
+
+### Fixed
+
+- Hyperliquid candle smoke test subscribes by display pair again, so its candle, reconnect and spot-name checks report real results
+
+## [1.16.35] - 2026-12-05
+
+### Fixed
+
+- Bitget USDT/USDC-futures ticker sockets now carry at most 50 symbols each, as the venue recommends. A single socket carrying hundreds of fast-updating futures tickers was being reset by the venue every half-minute, leaving those prices stale during each reconnect
+
+## [1.16.34] - 2026-12-05
+
+### Fixed
+
+- Bitget public sockets now log why they closed (close code and reason, or a missed pong) and how often, rate-limited per socket
+- Bitget sockets wait 10 s for a pong instead of 1 s, so a brief stall no longer drops a healthy connection
+- Bitget sockets are packed to at most 800 topics each
+- A venue error on one Bitget socket now rebuilds only that socket instead of every Bitget stream
+
+## [1.16.33] - 2026-12-05
+
+### Fixed
+
+- Bitget streams resubscribe all symbols within seconds after a reconnect, instead of losing later batches when the socket reconnects again
+
+## [1.16.32] - 2026-12-03
+
+### Changed
+
+- Bybit and Bitget futures order updates now carry the exchange's own cancel reason, when it gives one
+
+## [1.16.31] - 2026-12-01
+
+### Fixed
+
+- A Binance API key rejected during the user-stream subscribe no longer holds the shared Binance connection queue for the 60-second connect timeout, so other Binance spot, US, USD-M and COIN-M accounts reconnect promptly after a connector restart.
+
+## [1.16.30] - 2026-12-01
+
+### Changed
+
+- Balance updates are logged by account and asset count
+
 ## [1.16.29] - 2026-11-29
 
 ### Fixed
@@ -316,7 +373,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Kraken and Binance user streams now tell an account's bots to reconcile after a websocket reconnect, the way the bybit and bitget handlers already did. Both `reconnected` handlers only bumped the flap counter, so an in-place SDK reconnect published nothing on `userStreamInfo{exchangeUUID}` and the bots never re-checked their orders — any `executions` / `executionReport` message the venue emitted while the socket was down was lost until the next *process* restart. A safety order that filled while the socket was down could go unbooked for many hours for exactly this reason, and Kraken reconnects often enough that this was a wide hole. The signal is scoped to the one account's room, so it wakes a handful of bots rather than the fleet.
+- Kraken and Binance user streams now tell an account's bots to reconcile after a websocket reconnect, the way the bybit and bitget handlers already did. Both `reconnected` handlers only bumped the flap counter, so an in-place SDK reconnect published nothing on `userStreamInfo{exchangeUUID}` and the bots never re-checked their orders — any `executions` / `executionReport` message the venue emitted while the socket was down was lost until the next *process* restart. A DCA order that filled while the socket was down could go unbooked for many hours for exactly this reason, and Kraken reconnects often enough that this was a wide hole. The signal is scoped to the one account's room, so it wakes a handful of bots rather than the fleet.
 
 ## [1.14.7] - 2026-08-26
 

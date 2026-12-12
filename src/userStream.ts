@@ -88,6 +88,7 @@ import {
 }
 import { connectPaper } from './utils/paperTradingWS'
 import logger from './utils/logger'
+import { streamLogLine } from './utils/streamLogLine'
 import { IdMute, IdMutex } from './utils/mutex'
 import sleep from './utils/sleep'
 import {
@@ -321,6 +322,12 @@ export interface ExecutionReport {
   feeSide?: 'base' | 'quote'
   feeBreakdown?: { asset: string; amount: string }[]
   feePaidUsd?: string
+  /**
+   * The venue's own reason for cancelling the order, verbatim (Bybit v5
+   * `cancelType`, Bitget v2 futures `cancelReason`). Absent when the venue
+   * gives none. Consumers only log it — it changes no order handling.
+   */
+  cancelReason?: string
 }
 
 export type UserDataStreamEvent =
@@ -455,6 +462,8 @@ type BitgetSpotOrder = {
     fee: string
   }[]
   enterPointSource: string
+  /** v2 futures `orders` channel only: `normal_cancel` / `stp_cancel`. */
+  cancelReason?: string
 }
 
 /** A Unified Trading Account (v3) `order` push — one shape for every category. */
@@ -2294,6 +2303,9 @@ class UserConnector {
           this.logger(`${id} ws has closed ${data.wsKey} ${api.provider}`)
         })
 
+        // Fails the open below while it is still in flight. Set only for the
+        // duration of that open; see the auth branch of the handler below.
+        let rejectPendingOpen: ((err: Error) => void) | undefined
         // Recommended: receive error events (e.g. first reconnection failed)
         client.on('exception', async (data) => {
           let errorMsg = ''
@@ -2338,6 +2350,23 @@ class UserConnector {
             [-2015, -2014, -2008].includes(authCode) ||
             Number(wsErr?.status) === 401
           if (isAuthReject) {
+            // A subscribe Binance refuses never settles: on the WS-API path
+            // the rejection arrives here ~1-2s in, while `start()` stays
+            // pending until the 60s connect timeout below. That open holds the
+            // `openStreambinance` lane, which every Binance spot, US, USDM and
+            // COINM account shares, and the breaker needs `threshold` attempts
+            // to arm. After a restart, when the in-memory cooldowns are gone,
+            // the rejected keys queued ahead of the healthy ones and live
+            // accounts waited ~30 minutes for their user streams. Fail the
+            // pending open now, so the lane is released and the next attempt
+            // (and the breaker) proceed at once. The threshold is unchanged.
+            rejectPendingOpen?.(
+              new Error(
+                `Binance rejected the key during subscribe (${
+                  isFatalAuthReject ? authMsg : `code ${authCode || 401}`
+                })`,
+              ),
+            )
             const windowMs = Math.max(
               60_000,
               Number(process.env.USER_STREAM_AUTH_WINDOW_MS) || 10 * 60 * 1000,
@@ -2420,8 +2449,13 @@ class UserConnector {
           // after the connect timeout already won would otherwise surface as
           // an unhandled rejection. The race still sees the real rejection.
           started.catch(() => null)
+          const venueRejected = new Promise<void>((_, reject) => {
+            rejectPendingOpen = reject
+          })
+          venueRejected.catch(() => null)
           await Promise.race([
             started,
+            venueRejected,
             new Promise<void>((_, reject) => {
               connectTimer = setTimeout(() => {
                 this.logger(
@@ -2433,6 +2467,7 @@ class UserConnector {
             }),
           ]).finally(() => {
             if (connectTimer) clearTimeout(connectTimer)
+            rejectPendingOpen = undefined
           })
           opened = true
 
@@ -3943,7 +3978,7 @@ class UserConnector {
             // good: bots then discovered the fill on the next PROCESS restart,
             // which in practice meant the nightly one.
             //
-            // That is how a Kraken ETH/EUR safety order filled at 16:15 UTC on
+            // That is how a Kraken ETH/EUR DCA order filled at 16:15 UTC on
             // 2026-08-28 was not booked until 07:52 the next morning — 15h38m
             // of a deal carrying twice the position the engine thought it held,
             // with its take-profit priced off the stale average. The socket had
@@ -4402,7 +4437,7 @@ class UserConnector {
         }
       }
     }
-    logger.info(`msg ${streamMsg.uniqueMessageId}`)
+    logger.info(streamLogLine(id, streamMsg))
 
     if (!this.testMode) {
       this.redis?.publish(id, JSON.stringify(streamMsg))
@@ -4663,6 +4698,11 @@ class UserConnector {
             : category === 'inverse'
               ? { feeSide: 'base' as const }
               : {}),
+        // Why the venue cancelled it, for the consumer's log. "UNKNOWN" is
+        // Bybit's value for "no reason", so it is dropped like a blank.
+        ...(data.cancelType && data.cancelType !== 'UNKNOWN'
+          ? { cancelReason: data.cancelType }
+          : {}),
       }))
   }
 
@@ -4726,6 +4766,8 @@ class UserConnector {
         })),
         feePaid: chargeCost(primaryFeeLeg?.fee),
         feeAsset: primaryFeeLeg?.feeCoin,
+        // Why the venue cancelled it (v2 futures only), for the consumer's log.
+        ...(data.cancelReason ? { cancelReason: data.cancelReason } : {}),
       }
     })
   }
